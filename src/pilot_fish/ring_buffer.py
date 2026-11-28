@@ -3,7 +3,7 @@ from typing import Any
 
 
 class SPSCRingBuffer:
-    def __init__(self, capacity):
+    def __init__(self, capacity, on_full=None):
 
         if capacity <= 0 or capacity & (capacity - 1) != 0:
             raise ValueError("Capacity must be a power of 2")
@@ -11,6 +11,7 @@ class SPSCRingBuffer:
         self._buffer = [None] * capacity
         self._capacity = capacity
         self._mask = capacity - 1
+        self._on_full = on_full
 
         self._head = 0
         self._tail = 0
@@ -24,6 +25,8 @@ class SPSCRingBuffer:
 
         # Buffer is full of unread values
         if self._head - current_tail >= self._capacity:
+            if self._on_full is not None:
+                return self._on_full(item)
             return False
 
         head_index = self._head & self._mask

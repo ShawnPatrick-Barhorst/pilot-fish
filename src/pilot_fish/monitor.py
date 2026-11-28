@@ -3,6 +3,7 @@ import sys
 import sysconfig
 import threading
 import time
+from collections import deque
 from itertools import count
 from types import CodeType, FunctionType, MethodType
 
@@ -51,14 +52,23 @@ def _code_objects_of(cls) -> set[CodeType]:
 
 class ThreadState:
 
-    __slots__ = ("call_stack", "drained", "push", "ring", "thread")
+    __slots__ = ("call_stack", "drained", "engine", "push", "ring", "ring_capacity", "thread")
 
-    def __init__(self, ring_capacity: int):
+    def __init__(self, ring_capacity: int, engine):
         self.call_stack: list[tuple[int, CodeType, int | None]] = []
-        self.ring: SPSCRingBuffer = SPSCRingBuffer(ring_capacity)
+        self.ring_capacity = ring_capacity
+        self.engine = engine
+        self.ring: SPSCRingBuffer = SPSCRingBuffer(ring_capacity, self.hand_off)
         self.push = self.ring.push  # the method itself, not a call to it
         self.thread = threading.current_thread()
         self.drained = threading.Event()
+
+    def hand_off(self, row):
+        self.engine.overflow.append((self, self.ring))
+        self.ring = SPSCRingBuffer(self.ring_capacity, self.hand_off)
+        self.push = self.ring.push
+        self.engine.trigger_round.set()
+        return self.push(row)
 
 class Engine:
 
@@ -67,6 +77,8 @@ class Engine:
         self.sink = sink
         self.polling_interval = polling_interval
 
+        self.overflow: deque[tuple[ThreadState, SPSCRingBuffer]] = deque()
+        self.trigger_round = threading.Event()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, name='pilot-fish', daemon=True)
 
@@ -77,6 +89,7 @@ class Engine:
 
     def stop(self):
         self._stop_event.set()
+        self.trigger_round.set()
         self._thread.join()
         self._drain_all()
         self.sink.flush()
@@ -85,7 +98,9 @@ class Engine:
         self.monitor._thread_local.thread_state = None
         while not self._stop_event.is_set():
             self._drain_all()
-            self._stop_event.wait(self.polling_interval)
+            self.sink.flush()
+            self.trigger_round.wait(self.polling_interval)
+            self.trigger_round.clear()
 
     def _write_batch(self, thread_state: ThreadState, rows: list):
         newly_seen_functions = []
@@ -112,8 +127,14 @@ class Engine:
     def _drain_all(self):
         with self.monitor._thread_states_lock:
             thread_states = list(self.monitor._thread_states)
-        for thread_state in thread_states:
-            rows = thread_state.ring.drain()
+        rings = [(thread_state, thread_state.ring) for thread_state in thread_states]
+        for _ in range(len(self.overflow)):
+            thread_state, ring = self.overflow.popleft()
+            rows = ring.drain()
+            if rows:
+                self._write_batch(thread_state, rows)
+        for thread_state, ring in rings:
+            rows = ring.drain()
             if rows:
                 self._write_batch(thread_state, rows)
 
@@ -183,7 +204,7 @@ class Monitor:
         try:
             return self._thread_local.thread_state
         except AttributeError:
-            thread_state = ThreadState(self.ring_capacity)
+            thread_state = ThreadState(self.ring_capacity, self.engine)
             self._thread_local.thread_state = thread_state
             with self._thread_states_lock:
                 self._thread_states.append(thread_state)
