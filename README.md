@@ -37,8 +37,6 @@ or with uv:
 uv add pilot-fish
 ```
 
-## Quickstart
-
 ## Quick start
 
 ### Without a tap
